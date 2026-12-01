@@ -96,7 +96,20 @@ cd ~/code/arango-solutions-mcp-server && poetry run python ~/code/arango-shared-
 # Existing bootstrapped projects: preview, then merge-refresh hooks across ~/code.
 python3 ~/code/arango-shared-memory/scripts/rollout_cursor_hooks.py
 python3 ~/code/arango-shared-memory/scripts/rollout_cursor_hooks.py --apply
+
+# Are they still current? Exits 1 if any project is behind, 2 if one is unreadable.
+python3 ~/code/arango-shared-memory/scripts/rollout_cursor_hooks.py --check
+
+# Better: stop having to remember. Makes a merge that changes templates/ deploy itself.
+~/code/arango-shared-memory/scripts/install_rollout_on_merge.sh
 ```
+**Merging is not deploying.** The projects hold file copies, so a template change sits on
+`master` until someone runs the rollout — which went unnoticed three times in one week.
+`install_rollout_on_merge.sh` closes that: a pull or merge **on the default branch** that
+touches `templates/` runs the rollout at once, and can never fail the merge. Use
+`--dry-run` to have it warn instead of write, `--uninstall` to remove it. The weekly
+`maintain.py` job also runs `--check` and reports a stale estate as a failure, and
+`verify.py` prints how many projects are current.
 **Do NOT run `install.py` / `setup_*` / `phase*` against the shared cluster** — those stand up a *new*
 backend, not join an existing one. Full walkthrough: **[ONBOARDING.md](ONBOARDING.md)**.
 
