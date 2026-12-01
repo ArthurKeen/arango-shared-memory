@@ -176,6 +176,26 @@ Status legend used by audits: IMPLEMENTED / PARTIAL / MISSING / TEST-ONLY / SKIP
   not active, and was then blocked at every Stop by a queue only `/prd-sync` could
   clear — and `/prd-sync` was never set up for them.
 
+- **REQ-078** Merging a template change MUST NOT be able to leave the bootstrapped
+  projects running the version it replaced without anything reporting it. The projects
+  hold file copies, so a merge deploys nothing on its own. Three mechanisms, in order of
+  how much they ask of a person:
+
+  1. a merge on the default branch that changes `templates/` or the rollout script
+     SHALL deploy itself (`scripts/install_rollout_on_merge.sh`), and that hook MUST NOT
+     be able to fail the merge, act on a non-default branch, or act on a merge that
+     changed nothing it ships;
+  2. the scheduled maintenance pass SHALL ask (`rollout_cursor_hooks.py --check`) and
+     record a non-zero answer as a failure — it MUST report, never apply, because an
+     unattended write across thirty working trees is not a maintenance pass;
+  3. `verify.py` SHALL print how many projects are current, and MUST NOT turn a stale
+     checkout into a failed health check — deployment is not database health.
+
+  One definition of "current" (`rollout_cursor_hooks.stale_projects`) serves all three,
+  so they cannot disagree. Rationale: between 2026-11-19 and 11-24 three hook fixes were
+  merged, and each time thirty checkouts kept running the old version until a human
+  happened to ask. Being asked is not a mechanism.
+
 ## 9. Lifecycle and scheduled maintenance
 
 - **REQ-080** Lifecycle passes MUST exist for: near-duplicate supersede (demote, edge,
