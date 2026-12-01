@@ -387,15 +387,62 @@ def install(project: Path, *, apply: bool, stamp: str) -> tuple[str, list[str]]:
     return "updated", changes
 
 
+def stale_projects(root: Path) -> tuple[list[tuple[Path, list[str]]],
+                                        list[tuple[Path, list[str]]], int]:
+    """(stale, errored, total) for every discovered project under *root*.
+
+    Nothing is written. This is the one definition of "a project is behind the
+    templates", shared by --check, by verify.py's scorecard, and by the post-merge
+    hook, so the three can never disagree about what current means.
+
+    Merging a template change deploys nothing: the projects hold plain file copies.
+    Three times in twelve days (2026-11-19, -20, -24) a hook fix sat on master while
+    30 checkouts ran the version it replaced, and nothing anywhere reported it. The
+    rollout tool could always have told us -- it just had no exit code, so no
+    scheduled job and no human could ask it cheaply.
+    """
+    stale: list[tuple[Path, list[str]]] = []
+    errored: list[tuple[Path, list[str]]] = []
+    projects = discover(root)
+    for project in projects:
+        status, changes = install(project, apply=False, stamp="check")
+        if status == "error":
+            errored.append((project, changes))
+        elif changes:
+            stale.append((project, changes))
+    return stale, errored, len(projects)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path("~/code").expanduser())
     parser.add_argument("--apply", action="store_true", help="write changes (default: dry run)")
+    parser.add_argument("--check", action="store_true",
+                        help="report only projects that are behind, and exit non-zero "
+                             "if any are (1 = stale, 2 = error). For cron and CI.")
     args = parser.parse_args()
+    if args.check and args.apply:
+        parser.error("--check reports; it never writes. Drop one of --check/--apply.")
 
     root = args.root.expanduser().resolve()
     if not root.is_dir():
         parser.error(f"scan root does not exist: {root}")
+
+    if args.check:
+        stale, errored, total = stale_projects(root)
+        for project, changes in errored:
+            print(f"{'error':12} {project}: {', '.join(changes)}")
+        for project, changes in stale:
+            print(f"{'behind':12} {project}: {', '.join(changes)}")
+        print(f"projects={total} current={total - len(stale) - len(errored)} "
+              f"behind={len(stale)} error={len(errored)}")
+        if errored:
+            return 2
+        if stale:
+            print("run: python3 scripts/rollout_cursor_hooks.py --apply")
+            return 1
+        return 0
+
     stamp = time.strftime("%Y%m%d_%H%M%S")
     projects = discover(root)
     counts: dict[str, int] = {}

@@ -203,6 +203,17 @@ def main() -> int:
         if run("phase2b_extract.py", *passthru) != 0:
             failed.append("phase2b_extract.py")
 
+    # The estate on disk, which no DB pass can see. Merging a template change
+    # deploys nothing (the projects hold file copies), so master and the 30
+    # checkouts drift apart silently -- three times in twelve days before anyone
+    # noticed. This is the scheduled job, so this is where noticing belongs.
+    # Reports; never writes. Exit 1 means behind, 2 means a project is unreadable.
+    rollout_rc = run("rollout_cursor_hooks.py", "--check")
+    if rollout_rc != 0:
+        failed.append("rollout_cursor_hooks.py --check "
+                      + ("(projects are behind the templates)" if rollout_rc == 1
+                         else "(a project could not be read)"))
+
     if not SKIP_VERIFY:
         if run("verify.py") != 0:
             failed.append("verify.py")

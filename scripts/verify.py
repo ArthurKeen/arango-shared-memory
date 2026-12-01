@@ -206,6 +206,51 @@ def check_mcp_liveness(c) -> None:
         c.ok(f"all {len(MEMORY_TOOLS)} shared-memory tools exposed via MCP")
 
 
+def report_deployed_hooks(root=None) -> None:
+    """Say whether the bootstrapped projects still match the templates.
+
+    Merging a template change deploys nothing -- the projects hold file copies --
+    so master and the estate drift apart silently. It happened three times in twelve
+    days before anything reported it. maintain.py runs verify.py on its weekly
+    schedule, so putting the line here is what makes the drift get noticed without
+    anyone remembering to look.
+
+    Fails open and never fails the run: a missing scan root or an unreadable project
+    is a reason to say so, not a reason to call shared memory unhealthy.
+    """
+    print("\nDeployed hooks  (the estate on disk — the DB cannot see this)")
+    print("-" * 64)
+    try:
+        import importlib.util
+        from pathlib import Path
+        here = Path(__file__).resolve().parent / "rollout_cursor_hooks.py"
+        spec = importlib.util.spec_from_file_location("rollout_cursor_hooks", here)
+        rollout = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rollout)
+        scan = Path(root or os.environ.get("SHARED_MEMORY_SCAN_ROOT")
+                    or "~/code").expanduser()
+        if not scan.is_dir():
+            print(f"      {YELLOW}(scan root {scan} not found — set "
+                  f"SHARED_MEMORY_SCAN_ROOT to check deployment){RESET}")
+            return
+        stale, errored, total = rollout.stale_projects(scan)
+    except Exception as exc:  # noqa: BLE001 - a reporting line must never fail verify
+        print(f"      {YELLOW}(could not check deployment: "
+              f"{type(exc).__name__}: {exc}){RESET}")
+        return
+    current = total - len(stale) - len(errored)
+    print(f"  projects on the current templates:  {current}/{total}")
+    for project, changes in errored:
+        print(f"      {RED}unreadable: {project.name}: {', '.join(changes)}{RESET}")
+    if stale:
+        for project, changes in stale[:10]:
+            print(f"      {YELLOW}behind: {project.name}: {', '.join(changes)}{RESET}")
+        if len(stale) > 10:
+            print(f"      {YELLOW}... and {len(stale) - 10} more{RESET}")
+        print(f"      {YELLOW}run: python3 scripts/rollout_cursor_hooks.py --apply"
+              f"{RESET}")
+
+
 def main() -> int:
     hosts = [h.strip() for h in resolve("ARANGO_HOSTS", "http://localhost:8539").split(",") if h.strip()]
     username = resolve("ARANGO_ROOT_USERNAME", "root")
@@ -479,6 +524,9 @@ def main() -> int:
             print(f"  retrieval eval ({last['run_at'][:10]}, n={last['n_queries']}): {summary}")
         else:
             print(f"      {YELLOW}(no eval runs yet — run scripts/eval_retrieval.py){RESET}")
+
+    # --- deployed hooks (the DB cannot see this: it is 30 working trees on disk) ---
+    report_deployed_hooks()
 
     # --- MCP liveness (the agent-facing path; see check_mcp_liveness) ---
     print("\nMCP liveness  (the path agents actually use — DB checks above cannot see it)")
