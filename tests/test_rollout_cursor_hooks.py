@@ -338,6 +338,31 @@ class TestItDoesNotAskProjectsToVersionWhatItOverwrites(unittest.TestCase):
             ".cursor/hooks.json is rewritten on every rollout but projects are "
             "still asked to version it")
 
+    def test_every_rule_it_overwrites_is_ignored(self):
+        """Derived from CURSOR_RULE_FILES, so a rule added to the tuple without an
+        ignore line fails here rather than quietly reintroducing the churn."""
+        self.assertTrue(self.mod.CURSOR_RULE_FILES, "nothing to check")
+        for name in self.mod.CURSOR_RULE_FILES:
+            path = f".cursor/rules/{name}"
+            with self.subTest(rule=name):
+                self.assertTrue(
+                    any(fnmatch.fnmatch(path, pat) for pat in self.mod.IGNORE_LINES),
+                    f"{path} is rewritten on every rollout but projects are still "
+                    f"asked to version it")
+
+    def test_a_project_s_own_rules_are_left_alone(self):
+        """The rule must be ignored by name, never as `.cursor/rules/*.mdc`. Every one
+        of the 30 bootstrapped projects keeps rules of its own in that directory --
+        workflow.mdc is in all of them -- and those are the project's writing."""
+        for path in (".cursor/rules/workflow.mdc",
+                     ".cursor/rules/ui-architecture.mdc",
+                     ".cursor/rules/test-what-you-touch.mdc",
+                     ".cursor/rules/000-project-context.mdc"):
+            with self.subTest(path=path):
+                self.assertFalse(
+                    any(fnmatch.fnmatch(path, pat) for pat in self.mod.IGNORE_LINES),
+                    f"{path} belongs to the project, not to this tool")
+
     def test_the_rest_of_the_cursor_directory_is_left_alone(self):
         """The manifest rule must name one file. A project's MCP config and its own
         rules live beside it and are none of this tool's business."""
