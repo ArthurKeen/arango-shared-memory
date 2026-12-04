@@ -1,5 +1,6 @@
 """DB-free tests for Cursor hook rollout/merge behavior."""
 
+import fnmatch
 import importlib.util
 import json
 import re
@@ -304,6 +305,38 @@ class TestRolloutCursorHooks(unittest.TestCase):
                             f"bootstrap_project.sh never places {name}")
         # The reconciler imports classify/enqueue, which older drift_queue.py copies lack.
         self.assertIn("drift_queue.py", self.mod.CLAUDE_HOOK_FILES)
+
+
+class TestItDoesNotAskProjectsToVersionWhatItOverwrites(unittest.TestCase):
+    """9 of 30 projects tracked the Cursor hook scripts this tool rewrites. Their
+    copies then follow the branch: checking out anything older than the last refresh
+    reverts the hooks on disk, the next rollout restores them, and the tree is dirty
+    again -- agentic-graph-analytics did precisely that on 2026-12-01, hours after
+    its refresh was committed. The estate's own rule for this is already written
+    down, in fix-upstream-dont-fork.mdc."""
+
+    def setUp(self):
+        self.mod = _load()
+
+    def test_every_cursor_hook_it_overwrites_is_ignored(self):
+        self.assertTrue(self.mod.CURSOR_HOOK_FILES, "nothing to check")
+        for name in self.mod.CURSOR_HOOK_FILES:
+            path = f".cursor/hooks/{name}"
+            with self.subTest(hook=name):
+                self.assertTrue(
+                    any(fnmatch.fnmatch(path, pat) for pat in self.mod.IGNORE_LINES),
+                    f"{path} is rewritten on every rollout but projects are still "
+                    f"asked to version it")
+
+    def test_a_hook_it_does_not_own_is_left_alone(self):
+        """merge_hooks preserves unrelated Cursor hooks, so the ignore rule must not
+        be `.cursor/hooks/*` -- that would quietly stop a project versioning its own."""
+        for path in (".cursor/hooks/team_lint_gate.py",
+                     ".cursor/hooks/shared_notes.py"):
+            with self.subTest(path=path):
+                self.assertFalse(
+                    any(fnmatch.fnmatch(path, pat) for pat in self.mod.IGNORE_LINES),
+                    f"{path} belongs to the project, not to this tool")
 
 
 if __name__ == "__main__":

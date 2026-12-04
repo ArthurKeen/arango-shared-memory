@@ -75,11 +75,23 @@ EXCLUDED_PROJECTS = (
     "contextual-data-fabric",   # tracks .claude/ in a public repo; enforcement belongs in a reviewed PR there
 )
 OPT_OUT_MARKER = ".no-shared-memory-rollout"
+# This tool OWNS these paths: it overwrites them from templates/ on every run. A
+# project that versions them fights the tool -- 9 of 30 did. Their copies follow the
+# branch, so checking out anything older than the last refresh silently reverts the
+# hooks on disk, the next rollout restores them, and the working tree is dirty again.
+# agentic-graph-analytics did exactly that on 2026-12-01, hours after its refresh was
+# committed. Ignoring them is the same rule this estate already states to projects in
+# fix-upstream-dont-fork.mdc: do not keep a copy of something you do not own.
+#
+# The scripts stay on disk -- bootstrap_project.sh and this tool install them. Only
+# git stops carrying them, so a fresh clone gets them from the rollout, not from
+# whichever revision the branch happens to sit on.
 IGNORE_LINES = (
     ".cursor/.shared-memory-sessions/",
     ".cursor/hooks.json.pre-update.*",
     ".cursor/hooks/*.pre-update.*",
     ".cursor/rules/*.mdc.pre-update.*",
+    ".cursor/hooks/shared_memory_*.py",
 )
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "build", "dist"}
 
