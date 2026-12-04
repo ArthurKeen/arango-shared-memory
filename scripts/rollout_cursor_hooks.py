@@ -88,6 +88,12 @@ OPT_OUT_MARKER = ".no-shared-memory-rollout"
 # whichever revision the branch happens to sit on.
 IGNORE_LINES = (
     ".cursor/.shared-memory-sessions/",
+    # The hooks manifest is rewritten here whenever a template command changes, so a
+    # project that versions it reverts its own hooks on any checkout older than the
+    # last refresh -- the same churn the hook scripts caused. merged_hooks() keeps a
+    # project's own entries, so this is a default and not a verdict: a project that
+    # adds Cursor hooks of its own can drop the line and version the file again.
+    ".cursor/hooks.json",
     ".cursor/hooks.json.pre-update.*",
     ".cursor/hooks/*.pre-update.*",
     ".cursor/rules/*.mdc.pre-update.*",

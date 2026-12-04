@@ -328,6 +328,27 @@ class TestItDoesNotAskProjectsToVersionWhatItOverwrites(unittest.TestCase):
                     f"{path} is rewritten on every rollout but projects are still "
                     f"asked to version it")
 
+    def test_the_hooks_manifest_it_rewrites_is_ignored(self):
+        """install() rewrites .cursor/hooks.json whenever a template command changes,
+        so versioning it reproduces the hook scripts' churn on the manifest itself.
+        All 30 projects held only this tool's four entries when the line was added."""
+        self.assertTrue(
+            any(fnmatch.fnmatch(".cursor/hooks.json", pat)
+                for pat in self.mod.IGNORE_LINES),
+            ".cursor/hooks.json is rewritten on every rollout but projects are "
+            "still asked to version it")
+
+    def test_the_rest_of_the_cursor_directory_is_left_alone(self):
+        """The manifest rule must name one file. A project's MCP config and its own
+        rules live beside it and are none of this tool's business."""
+        for path in (".cursor/mcp.json",
+                     ".cursor/environment.json",
+                     ".cursor/rules/team-conventions.mdc"):
+            with self.subTest(path=path):
+                self.assertFalse(
+                    any(fnmatch.fnmatch(path, pat) for pat in self.mod.IGNORE_LINES),
+                    f"{path} belongs to the project, not to this tool")
+
     def test_a_hook_it_does_not_own_is_left_alone(self):
         """merge_hooks preserves unrelated Cursor hooks, so the ignore rule must not
         be `.cursor/hooks/*` -- that would quietly stop a project versioning its own."""
