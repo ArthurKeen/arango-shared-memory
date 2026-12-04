@@ -98,6 +98,12 @@ IGNORE_LINES = (
     ".cursor/hooks/*.pre-update.*",
     ".cursor/rules/*.mdc.pre-update.*",
     ".cursor/hooks/shared_memory_*.py",
+    # Named one file at a time, deliberately. Every bootstrapped project keeps its own
+    # rules in this directory -- workflow.mdc is in all 30, and several carry a dozen
+    # more -- so `.cursor/rules/*.mdc` would stop a project versioning its own writing.
+    # Only rules this tool overwrites byte-for-byte belong here; see CURSOR_RULE_FILES,
+    # which the tests hold this list against.
+    ".cursor/rules/fix-upstream-dont-fork.mdc",
 )
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "build", "dist"}
 
