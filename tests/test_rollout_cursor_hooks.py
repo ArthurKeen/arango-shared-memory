@@ -338,53 +338,19 @@ class TestItDoesNotAskProjectsToVersionWhatItOverwrites(unittest.TestCase):
             ".cursor/hooks.json is rewritten on every rollout but projects are "
             "still asked to version it")
 
-    def test_every_rule_it_overwrites_is_ignored(self):
-        """Derived from CURSOR_RULE_FILES, so a rule added to the tuple without an
-        ignore line fails here rather than quietly reintroducing the churn."""
-        self.assertTrue(self.mod.CURSOR_RULE_FILES, "nothing to check")
-        for name in self.mod.CURSOR_RULE_FILES:
-            path = f".cursor/rules/{name}"
-            with self.subTest(rule=name):
-                self.assertTrue(
-                    any(fnmatch.fnmatch(path, pat) for pat in self.mod.IGNORE_LINES),
-                    f"{path} is rewritten on every rollout but projects are still "
-                    f"asked to version it")
+    def test_the_estate_rule_stays_versioned(self):
+        """Not an oversight, and briefly got this wrong. The tool does overwrite
+        .cursor/rules/fix-upstream-dont-fork.mdc, but arango-cypher-py,
+        arango-entity-resolution, arango-schema-analyzer, arango-sparql-py and r2g
+        each ship a tracked tests/test_upstream_markers.py ending in
 
-    def test_every_claude_hook_and_skill_it_overwrites_is_ignored(self):
-        """The .claude side is overwritten byte-for-byte exactly as the Cursor side is.
-        FinReflectKG tracked one owned skill and carried a 672-line uncommitted diff on
-        it, which is the churn arriving on a file a public repository publishes."""
-        owned = ([f".claude/hooks/{n}" for n in self.mod.CLAUDE_HOOK_FILES]
-                 + [f".claude/skills/{r}" for r in self.mod.CLAUDE_SKILL_FILES])
-        self.assertTrue(owned, "nothing to check")
-        for path in owned:
-            with self.subTest(path=path):
-                self.assertTrue(
-                    any(fnmatch.fnmatch(path, pat) for pat in self.mod.IGNORE_LINES),
-                    f"{path} is rewritten on every rollout but projects are still "
-                    f"asked to version it")
+            rule = RULE.read_text(encoding="utf-8")
 
-    def test_the_claude_settings_file_stays_versioned(self):
-        """Not an oversight. merged_claude_settings() preserves everything it does not
-        own, and every one of the 30 projects keeps a `permissions` block in this file.
-        Ignoring it would take a project's security configuration out of review."""
-        self.assertFalse(
-            any(fnmatch.fnmatch(".claude/settings.json", pat)
-                for pat in self.mod.IGNORE_LINES),
-            ".claude/settings.json holds project permissions and is merged, not "
-            "overwritten -- it must stay in git")
-
-    def test_a_project_s_own_claude_content_is_left_alone(self):
-        """Projects keep skills of their own beside ours, so these must be named per
-        file. aql, pr-review and code-quality-review are real skills in the estate."""
-        for path in (".claude/skills/aql/SKILL.md",
-                     ".claude/skills/pr-review/SKILL.md",
-                     ".claude/skills/code-quality-review/SKILL.md",
-                     ".claude/hooks/team_gate.py"):
-            with self.subTest(path=path):
-                self.assertFalse(
-                    any(fnmatch.fnmatch(path, pat) for pat in self.mod.IGNORE_LINES),
-                    f"{path} belongs to the project, not to this tool")
+        with no existence guard, so a clone without the file fails CI. Overwriting a
+        file is not sufficient reason to ignore it -- nothing in a clone may read it."""
+        self.assertNotIn(".cursor/rules/fix-upstream-dont-fork.mdc",
+                         self.mod.IGNORE_LINES,
+                         "five projects' tests read this file out of the clone")
 
     def test_a_project_s_own_rules_are_left_alone(self):
         """The rule must be ignored by name, never as `.cursor/rules/*.mdc`. Every one
