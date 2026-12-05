@@ -104,6 +104,15 @@ IGNORE_LINES = (
     # Only rules this tool overwrites byte-for-byte belong here; see CURSOR_RULE_FILES,
     # which the tests hold this list against.
     ".cursor/rules/fix-upstream-dont-fork.mdc",
+    # .claude/settings.json is deliberately absent. merged_claude_settings() preserves
+    # everything it does not own, and all 30 projects keep a "permissions" block there.
+    # That is the project's security configuration; it must stay reviewable in git.
+) + tuple(f".claude/hooks/{name}" for name in CLAUDE_HOOK_FILES) + tuple(
+    # Derived, not written out: a file added to either tuple cannot acquire an owner
+    # here and lose its ignore line, which is how this list would otherwise go stale.
+    # Named per file rather than per directory because projects keep skills of their
+    # own beside ours -- aql, pr-review, code-quality-review, scorecard-refresh.
+    f".claude/skills/{rel}" for rel in CLAUDE_SKILL_FILES
 )
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "build", "dist"}
 
