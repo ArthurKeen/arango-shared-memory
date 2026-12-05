@@ -103,7 +103,12 @@ IGNORE_LINES = (
     # more -- so `.cursor/rules/*.mdc` would stop a project versioning its own writing.
     # Only rules this tool overwrites byte-for-byte belong here; see CURSOR_RULE_FILES,
     # which the tests hold this list against.
-    ".cursor/rules/fix-upstream-dont-fork.mdc",
+    # .cursor/rules/fix-upstream-dont-fork.mdc is deliberately absent, and was briefly
+    # listed here in error. The tool does overwrite it, but five projects ship a tracked
+    # tests/test_upstream_markers.py whose last test does RULE.read_text() with no
+    # existence guard, so a clone without the file fails CI. A file this tool rewrites
+    # is safe to ignore only when nothing in a clone reads it; this one is published
+    # content, not infrastructure.
     # .claude/settings.json is deliberately absent. merged_claude_settings() preserves
     # everything it does not own, and all 30 projects keep a "permissions" block there.
     # That is the project's security configuration; it must stay reviewable in git.
