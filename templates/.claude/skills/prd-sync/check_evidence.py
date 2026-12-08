@@ -9,16 +9,28 @@ audit and the database: a claim the script cannot confirm must be downgraded.
 stdin:
     {"claims": [
         {"req_id": "REQ-001", "classification": "IMPLEMENTED",
-         "evidence": ["src/auth/jwt.ts:42", "src/auth/mw.ts:10-25"],
-         "term": "jwt"}          # optional: a term that must appear in the file
+         "evidence": [
+             {"evidence": "src/auth/jwt.ts:42", "term": "verify_jwt"},
+             {"evidence": "src/auth/mw.ts:10-25", "term": "require_auth"}
+         ]},
+        {"req_id": "REQ-002", "classification": "IMPLEMENTED",
+         "evidence": ["src/auth/jwt.ts:42"],
+         "term": "verify_jwt"}   # claim-level term: the default for every item
     ]}
+
+EVERY citation must carry a term, per item or inherited from the claim. A
+citation without one is `term_required` and fails. A line-range check alone
+certifies only that the line exists: on 2026-12-07 two citations in a live
+project pointed at unrelated code while passing every range check — one had
+rotted as the file grew by ~2000 lines, the other was wrong the day it was
+written. The term is what makes a citation falsifiable.
 
 stdout: JSON verdicts per claim; exit 0 = all IMPLEMENTED/OUTDATED-PRD claims
 verified, exit 1 = at least one failed (downgrade those to PARTIAL), exit 2 =
 malformed input.
 
 Evidence verdicts: verified | missing_file | line_out_of_range | term_not_found
-| malformed. A claim is verified only if it has >=1 evidence item and all items
+| term_required | malformed. A claim is verified only if it has >=1 evidence item and all items
 verify. Classifications that assert code exists (IMPLEMENTED, OUTDATED-PRD,
 TEST-ONLY, PARTIAL-with-evidence) are checked; MISSING/SKIP pass through.
 """
@@ -89,6 +101,22 @@ def check_evidence_item(item: str, term: str | None = None, root: str = "."):
     return "verified", ""
 
 
+def normalize_evidence(item, default_term: str | None = None):
+    """Accept a citation as a plain string or as {"evidence": ..., "term": ...}.
+
+    Returns (citation, term). The item's own term wins; otherwise the claim-level
+    term applies. Per-item terms exist because one term per claim forces a caller
+    citing two different symbols to split the claim artificially, and a caller who
+    does not split it supplies a term that cannot match both — which is how a
+    termless-in-practice citation slips through.
+    """
+    if isinstance(item, dict):
+        citation = item.get("evidence")
+        term = item.get("term") or default_term
+        return citation, term
+    return item, default_term
+
+
 def check_claim(claim: dict, root: str = "."):
     """Verify one claim. Returns a result dict with per-evidence verdicts."""
     req_id = claim.get("req_id", "?")
@@ -112,13 +140,23 @@ def check_claim(claim: dict, root: str = "."):
         result["reason"] = "no evidence cited for a classification that asserts code exists"
         return result
 
-    for item in evidence:
-        verdict, detail = check_evidence_item(item, term=term, root=root)
+    for raw in evidence:
+        citation, item_term = normalize_evidence(raw, default_term=term)
+        if not (isinstance(item_term, str) and item_term.strip()):
+            # A citation with no term is only ever range-checked, and a line-range
+            # check certifies nothing beyond the line existing. Refuse it rather
+            # than report it as verified.
+            verdict, detail = "term_required", (
+                "no term for this citation: a line-range check cannot tell a correct "
+                "citation from one pointing at unrelated code. Give \"term\" per "
+                "evidence item, or a claim-level \"term\" for all of them.")
+        else:
+            verdict, detail = check_evidence_item(citation, term=item_term, root=root)
         result["evidence_results"].append(
-            {"evidence": item, "verdict": verdict, "detail": detail})
+            {"evidence": citation, "term": item_term, "verdict": verdict, "detail": detail})
         if verdict != "verified":
             result["verdict"] = "failed"
-            result["reason"] = f"{item}: {verdict}" + (f" ({detail})" if detail else "")
+            result["reason"] = f"{citation}: {verdict}" + (f" ({detail})" if detail else "")
     return result
 
 
@@ -141,8 +179,11 @@ def main() -> int:
             "claims": len(results),
             "verified": sum(1 for r in results if r["verdict"] == "verified"),
             "failed": len(failed),
-            "action_required": ("downgrade the failed IMPLEMENTED/OUTDATED-PRD/TEST-ONLY "
-                                "claims to PARTIAL (gap: evidence unverifiable)" if failed else ""),
+            "action_required": (
+                "term_required means the citation was never checked, only range-checked: "
+                "add the expected symbol and re-run. Otherwise downgrade the failed "
+                "IMPLEMENTED/OUTDATED-PRD/TEST-ONLY claims to PARTIAL "
+                "(gap: evidence unverifiable)" if failed else ""),
         },
     }, sys.stdout, indent=2)
     print()

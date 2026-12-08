@@ -128,17 +128,38 @@ that cannot be mechanically confirmed must not be persisted as IMPLEMENTED:
 python3 .claude/skills/prd-sync/check_evidence.py <<'EOF'
 {"claims": [
   {"req_id": "REQ-001", "classification": "IMPLEMENTED",
-   "evidence": ["src/auth/jwt.ts:42"], "term": "jwt"},
+   "evidence": [
+     {"evidence": "src/auth/jwt.ts:42", "term": "verify_jwt"},
+     {"evidence": "src/auth/mw.ts:10-25", "term": "require_auth"}
+   ]},
   {"req_id": "REQ-007", "classification": "PARTIAL",
-   "evidence": ["src/api/users.ts:89"]}
+   "evidence": ["src/api/users.ts:89"], "term": "validate_fields"}
 ]}
 EOF
 ```
 
-It verifies each cited file exists, each cited line is in range, and (when `term` is given) the
-term appears near the cited line. **Any IMPLEMENTED claim with a failed verdict is downgraded to
+It verifies each cited file exists, each cited line is in range, and that the citation's `term`
+appears near the cited line. **Any IMPLEMENTED claim with a failed verdict is downgraded to
 PARTIAL** with gap `evidence unverifiable: <reason>`. Exit code 1 means at least one claim failed
 — fix the classifications before Phase 3. This gate is not overridable.
+
+**Every citation MUST carry a term.** Give it per evidence item, or a claim-level `term` that
+every item inherits. A citation without one is `term_required` and fails — it is *not* reported
+as verified, because without a term the script can only confirm that the line exists.
+
+> **Why this is a hard requirement rather than a nicety.** A line-range check cannot tell a
+> correct citation from one pointing at unrelated code, and both failure modes are silent. On
+> 2026-12-07 a live project found two: a PRD note citing `service.py:3457` for a function that
+> had moved to `:5448` as the file grew ~2000 lines beneath it, and a drift alert citing
+> `forAsset.ts:109` for an action defined in a different file — wrong the day it was written,
+> not rotted. Both were green under every range check, including a sweep of all 92 citations in
+> that PRD run an hour earlier. Only the term check failed them. A termless citation is an
+> unfalsifiable claim, so the gate now refuses to let one stand as evidence.
+
+Per-item terms exist because one term per claim cannot match two citations naming different
+symbols. Without them, a caller either splits the claim artificially or supplies a term that
+matches only one item — which is how a citation ends up termless in practice while appearing
+to have a term.
 
 **In a git worktree** `.claude/` is not checked out (it is gitignored), so run the script
 from the main checkout, staying in the worktree so cited paths resolve there:
@@ -391,7 +412,8 @@ not finish, so the gate should still fire. Do not clear it early to silence the 
 ## Key invariants
 - Never claim IMPLEMENTED without `file:line` evidence. A test is not an implementation.
 - Evidence must pass `check_evidence.py` (Phase 2.5) before it is persisted — no exceptions,
-  no override flag.
+  no override flag. That includes drift alerts: **never persist an alert whose evidence has no
+  term**, since a termless citation is only range-checked and so was never really verified.
 - Never skip Phase 2 — even if you believe the code is aligned, grep it.
 - OUTDATED-PRD produces a proposed patch, never a silent absorption of the divergence and
   never an unapproved PRD edit.
