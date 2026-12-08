@@ -112,8 +112,75 @@ class TestCheckClaim(unittest.TestCase):
 
     def test_implemented_verified(self):
         r = ce.check_claim({"req_id": "REQ-4", "classification": "IMPLEMENTED",
-                            "evidence": ["ok.py:1"]}, root=self.dir.name)
+                            "evidence": ["ok.py:1"], "term": "x = 1"},
+                           root=self.dir.name)
         self.assertEqual(r["verdict"], "verified")
+
+    def test_termless_citation_is_refused(self):
+        """CHANGED 2026-12-07: this claim used to verify. A citation with no term
+        is only range-checked, which certifies nothing beyond the line existing."""
+        r = ce.check_claim({"req_id": "REQ-5", "classification": "IMPLEMENTED",
+                            "evidence": ["ok.py:1"]}, root=self.dir.name)
+        self.assertEqual(r["verdict"], "failed")
+        self.assertEqual(r["evidence_results"][0]["verdict"], "term_required")
+
+    def test_blank_term_is_not_a_term(self):
+        r = ce.check_claim({"req_id": "REQ-6", "classification": "IMPLEMENTED",
+                            "evidence": ["ok.py:1"], "term": "   "},
+                           root=self.dir.name)
+        self.assertEqual(r["evidence_results"][0]["verdict"], "term_required")
+
+    def test_partial_with_termless_evidence_is_refused(self):
+        """PARTIAL may cite nothing, but what it does cite must be checkable."""
+        r = ce.check_claim({"req_id": "REQ-7", "classification": "PARTIAL",
+                            "evidence": ["ok.py:1"]}, root=self.dir.name)
+        self.assertEqual(r["evidence_results"][0]["verdict"], "term_required")
+
+    def test_per_item_terms_beat_a_single_claim_term(self):
+        """The real case: two citations naming different symbols. One claim-level
+        term cannot match both, so per-item terms are what make the requirement
+        usable instead of forcing the caller to split the claim."""
+        with open(os.path.join(self.dir.name, "a.py"), "w") as fh:
+            fh.write("def alpha():\n    pass\n")
+        with open(os.path.join(self.dir.name, "b.py"), "w") as fh:
+            fh.write("def beta():\n    pass\n")
+        r = ce.check_claim({"req_id": "REQ-8", "classification": "IMPLEMENTED",
+                            "evidence": [{"evidence": "a.py:1", "term": "alpha"},
+                                         {"evidence": "b.py:1", "term": "beta"}]},
+                           root=self.dir.name)
+        self.assertEqual(r["verdict"], "verified")
+
+    def test_item_term_overrides_claim_term(self):
+        with open(os.path.join(self.dir.name, "b.py"), "w") as fh:
+            fh.write("def beta():\n    pass\n")
+        r = ce.check_claim({"req_id": "REQ-9", "classification": "IMPLEMENTED",
+                            "evidence": [{"evidence": "b.py:1", "term": "beta"}],
+                            "term": "nonsense"}, root=self.dir.name)
+        self.assertEqual(r["verdict"], "verified")
+
+    def test_item_without_term_inherits_the_claim_term(self):
+        r = ce.check_claim({"req_id": "REQ-10", "classification": "IMPLEMENTED",
+                            "evidence": [{"evidence": "ok.py:1"}], "term": "x = 1"},
+                           root=self.dir.name)
+        self.assertEqual(r["verdict"], "verified")
+
+    def test_the_defect_this_change_exists_to_catch(self):
+        """Reproduces FR-13: a citation that is in range but points at unrelated
+        code. The range check passes it; only the term check fails it."""
+        path = os.path.join(self.dir.name, "big.py")
+        with open(path, "w") as fh:
+            fh.write("def upload_source_document():\n    pass\n")
+            fh.write("filler\n" * 50)
+            fh.write("def unrelated_serializer():\n    pass\n")
+        # cited line is well within range, but names the wrong thing
+        self.assertEqual(
+            ce.check_evidence_item("big.py:53", term="upload_source_document",
+                                   root=self.dir.name)[0],
+            "term_not_found")
+        self.assertEqual(
+            ce.check_evidence_item("big.py:1", term="upload_source_document",
+                                   root=self.dir.name)[0],
+            "verified")
 
 
 class TestMainProcess(unittest.TestCase):
