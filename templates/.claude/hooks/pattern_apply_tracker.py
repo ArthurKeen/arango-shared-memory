@@ -26,13 +26,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import subprocess
 import sys
 import tempfile
 
 # The sibling lives beside this file; add its directory for importers that load it by path.
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from hook_paths import (  # noqa: E402
-    ensure_private_dir, merge_legacy_state, state_dir)
+    ensure_private_dir, merge_legacy_state, project_root, state_dir)
 
 # Resolved per call, not at import: hook_paths.state_dir() reads
 # CLAUDE_PROJECT_DIR and the main checkout, so a session that moves into a
@@ -348,6 +350,109 @@ def verdict(payload):
     return None, None
 
 
+#: Tokens that end one command and start the next, as shlex emits them with
+#: punctuation_chars. Redirections such as `>&` are punctuation too, but do not
+#: start a command, so they are left out.
+_COMMAND_BREAKS = {"&&", "||", ";", ";;", "|", "|&", "&", "(", ")"}
+
+
+def check_directory(command, base):
+    """The directory the last check in `command` ran in, or None when unknowable.
+
+    Follows `cd`/`pushd` from `base` the way the shell would, including a subshell
+    restoring the directory at its closing paren. Returns None for anything it cannot
+    resolve -- `cd -`, an unset variable, a script shlex cannot tokenise -- so the
+    caller keeps its old behaviour instead of guessing.
+    """
+    try:
+        lexer = shlex.shlex(command.replace("\n", " ; "), posix=True,
+                            punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    here, stack, found = base, [], None
+    segment = []
+
+    def close(seg, cwd):
+        return cwd if seg and VERIFY_RE.match(" ".join(seg)) else None
+
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in _COMMAND_BREAKS:
+            found = close(segment, here) or found
+            segment = []
+            if tok == "(":
+                stack.append(here)
+            elif tok == ")" and stack:
+                here = stack.pop()
+            i += 1
+            continue
+        if not segment and tok in ("cd", "pushd"):
+            target = tokens[i + 1] if i + 1 < len(tokens) else None
+            if target is None or target in _COMMAND_BREAKS:
+                target = "~"
+            else:
+                i += 1
+            if here is None or target == "-":
+                here = None
+            else:
+                target = os.path.expandvars(os.path.expanduser(target))
+                here = None if "$" in target else os.path.normpath(
+                    os.path.join(here, target))
+            segment = ["cd"]
+            i += 1
+            continue
+        segment.append(tok)
+        i += 1
+    return close(segment, here) or found
+
+
+def _common_dir(path):
+    """The repository a path belongs to (its git common dir), or None outside git."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", path, "rev-parse", "--path-format=absolute",
+             "--git-common-dir"],
+            capture_output=True, text=True, timeout=5, check=False,
+            stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0 or not out.stdout.strip():
+        return None
+    return os.path.realpath(out.stdout.strip())
+
+
+def ran_in_another_project(payload, command):
+    """True only when the check provably ran outside this project.
+
+    The ledger is keyed by session, and a session is not a project. A subagent that
+    runs `cd /scratch/wt-other-repo && pytest` reports its red result under the
+    parent's session id, so the parent's gate then blocked on another repository's
+    failing suite -- one the parent could never turn green, leaving a false
+    `failed` as its only exit. Seen in an arango-entity-resolution session on
+    2026-12-18, where scratch worktrees of two other repositories were blamed.
+
+    A linked worktree of this project's own repository still counts: the gate
+    follows a session into its worktrees on purpose (see hook_paths.state_dir).
+    Anything undecidable returns False, which keeps the behaviour this had before.
+    """
+    base = payload.get("cwd") or os.getcwd()
+    where = check_directory(command, base)
+    if not where or not os.path.isdir(where):
+        return False
+    where = os.path.realpath(where)
+    root = os.path.realpath(project_root())
+    if where == root or where.startswith(root + os.sep):
+        return False
+    theirs, ours = _common_dir(where), _common_dir(root)
+    if theirs and ours:
+        return theirs != ours
+    # Outside the project's tree and not in its repository (or no repository at all).
+    return True
+
+
 def check_identity(command):
     """Which check this command runs, independent of how it was invoked.
 
@@ -608,6 +713,8 @@ def update(payload):
             return out
         passed, code = verdict(payload)
         if passed is None:
+            return out
+        if ran_in_another_project(payload, command):
             return out
         # Record even with nothing surfaced yet. Requiring a prior pattern-search
         # dropped every check run BEFORE the first one, which is the ordinary order:
