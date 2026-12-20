@@ -1002,3 +1002,87 @@ class TestAnEditScriptFollowedByChecksStaysClearable(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestOnlyThisProjectsChecksCount(unittest.TestCase):
+    """The ledger is keyed by session, and a session is not a project.
+
+    A subagent that runs `cd /scratch/wt-of-another-repo && pytest` reports under the
+    parent's session id. Before this guard the parent's gate blocked on that other
+    repository's red suite, which nothing in the parent's project could turn green --
+    so the only way out was recording a false `failed`, the one outcome this whole
+    mechanism exists to keep honest. Seen 2026-12-18 in arango-entity-resolution,
+    blamed for red runs in scratch worktrees of two other repositories.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.fx = EvidenceFixture(self._tmp.name)
+        self.other = os.path.join(self._tmp.name, "other-repo")
+        os.makedirs(self.other)
+        subprocess.run(["git", "init", "-q"], cwd=self.other, check=True)
+        self.plain = os.path.join(self._tmp.name, "not-a-repo")
+        os.makedirs(self.plain)
+        self.fx.track(self.fx.repo, dict(SEARCH, session_id="s1"))
+
+    def red(self, command, cwd=None):
+        self.fx.track(cwd or self.fx.repo,
+                      dict(bash(command, ok=False), session_id="s1"))
+
+    def test_a_red_check_in_another_repository_is_not_recorded(self):
+        self.red(f"cd {self.other} && python3 -m pytest -q")
+        self.assertEqual(self.fx.verifications(), [])
+
+    def test_it_does_not_contest_a_claim(self):
+        self.red(f"cd {self.other} && npx tsc --noEmit")
+        self.fx.track(self.fx.repo, dict(applied("worked"), session_id="s1"))
+        self.assertIsNone(self.fx.state().get("contested"))
+
+    def test_a_red_check_outside_any_repository_is_not_recorded(self):
+        self.red(f"cd {self.plain} && pytest")
+        self.assertEqual(self.fx.verifications(), [])
+
+    def test_control_the_same_red_check_in_the_project_is_recorded(self):
+        """Without this, the tests above would pass if nothing were recorded at all."""
+        self.red(f"cd {self.fx.repo} && python3 -m pytest -q")
+        self.assertEqual(len(self.fx.verifications()), 1)
+        self.fx.track(self.fx.repo, dict(applied("worked"), session_id="s1"))
+        self.assertIsNotNone(self.fx.state().get("contested"))
+
+    def test_the_projects_own_linked_worktree_still_counts(self):
+        """The gate follows a session into its worktrees on purpose."""
+        self.red(f"cd {self.fx.wt} && pytest")
+        self.assertEqual(len(self.fx.verifications()), 1)
+
+    def test_a_subshell_cd_does_not_move_the_check(self):
+        self.red(f"(cd {self.other} && git status) ; pytest -q")
+        self.assertEqual(len(self.fx.verifications()), 1)
+
+    def test_a_cd_after_the_check_does_not_move_it(self):
+        # The status is cd's here, so the verdict has to come from pytest's summary.
+        self.fx.track(self.fx.repo, dict(
+            bash(f"pytest -q ; cd {self.other}", ok=False,
+                 text="Error: Exit code 1\n1 failed, 2 passed"), session_id="s1"))
+        self.assertEqual(len(self.fx.verifications()), 1)
+
+    def test_a_quoted_path_is_followed(self):
+        spaced = os.path.join(self._tmp.name, "other dir")
+        os.makedirs(spaced)
+        subprocess.run(["git", "init", "-q"], cwd=spaced, check=True)
+        self.red(f'cd "{spaced}" && pytest')
+        self.assertEqual(self.fx.verifications(), [])
+
+    def test_a_directory_it_cannot_resolve_keeps_the_old_behaviour(self):
+        """An unset variable or `cd -` is not evidence of another project."""
+        for cmd in ("cd $SURELY_UNSET_DIR_VAR && pytest", "cd - && pytest"):
+            with self.subTest(cmd=cmd):
+                before = len(self.fx.verifications())
+                self.red(cmd)
+                self.assertEqual(len(self.fx.verifications()), before + 1)
+
+    def test_the_session_cwd_counts_when_there_is_no_cd(self):
+        """A hook payload's cwd is where a bare command ran."""
+        self.fx.track(self.fx.repo, dict(bash("pytest", ok=False), session_id="s1",
+                                         cwd=self.other))
+        self.assertEqual(self.fx.verifications(), [])
