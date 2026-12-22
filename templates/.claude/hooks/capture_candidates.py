@@ -20,10 +20,18 @@ actual judgment — save the real lessons, delete the noise.
 Contract: never blocks, never prints, exits 0 on ANY failure (fail-open, like
 every hook in this family). Idempotent per session: re-running overwrites this
 session's queue file (and removes it if the session yields no candidates).
+
+Triage sticks. The hook runs at every stop and re-reads the whole transcript, so
+without a memory of what it already queued, deleting a reviewed queue file only
+lasted until the next stop, which wrote the same candidates back. A per-session
+ledger (`.seen-<session>`, a dotfile with no .json suffix so the digest does not
+count it) records every candidate ever queued. One that was queued before and is
+no longer in the queue file was triaged, and is not queued again.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -139,6 +147,13 @@ def _event_identity(name, command):
 
 def mine(transcript_path):
     """Return (candidates, tool_call_count) mined from a Claude Code JSONL transcript."""
+    candidates, tool_calls = _mine_all(transcript_path)
+    return candidates[:MAX_CANDIDATES], tool_calls
+
+
+def _mine_all(transcript_path):
+    """Every candidate in the transcript, uncapped, so triaged ones can be dropped
+    before the cap rather than crowding out the ones nobody has seen."""
     tool_use = {}          # id -> {"name","command"}
     tool_events = []       # ordered: {"key","label","ok"} across Bash + MCP tools
     corrections = []
@@ -209,7 +224,39 @@ def mine(transcript_path):
                            "summary": "user correction/redirection — candidate feedback memory",
                            "evidence": {"message": c}})
 
-    return candidates[:MAX_CANDIDATES], len(tool_events)
+    return candidates, len(tool_events)
+
+
+def fingerprint(candidate):
+    """A stable identity for a candidate across re-runs over the same transcript."""
+    blob = json.dumps(candidate, sort_keys=True, ensure_ascii=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def _read_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def triaged(queue_file, ledger_file):
+    """Fingerprints queued in an earlier run that are no longer in the queue file.
+
+    The documented triage is deleting the file (or removing entries from it), so
+    anything the ledger remembers queuing that the file no longer holds was
+    reviewed. A queue file that exists but cannot be read keeps everything pending
+    rather than guessing.
+    """
+    seen = set(_read_json(ledger_file, {}).get("queued", []))
+    if not os.path.exists(queue_file):
+        return seen
+    queued = _read_json(queue_file, None)
+    if not isinstance(queued, dict):
+        return set()
+    still = {fingerprint(c) for c in queued.get("candidates", []) if isinstance(c, dict)}
+    return seen - still
 
 
 def main() -> int:
@@ -223,8 +270,11 @@ def main() -> int:
     session = payload.get("session_id") or os.path.splitext(os.path.basename(transcript))[0]
     session = re.sub(r"[^A-Za-z0-9_-]", "-", str(session))[:80]
     queue_file = os.path.join(QUEUE_DIR, f"{session}.json")
+    ledger_file = os.path.join(QUEUE_DIR, f".seen-{session}")
 
-    candidates, tool_calls = mine(transcript)
+    candidates, tool_calls = _mine_all(transcript)
+    done = triaged(queue_file, ledger_file)
+    candidates = [c for c in candidates if fingerprint(c) not in done][:MAX_CANDIDATES]
 
     if not candidates or tool_calls < MIN_TOOL_CALLS:
         # idempotency: a re-run that finds nothing clears this session's stale file
@@ -242,6 +292,10 @@ def main() -> int:
                            "Review with /pattern-save: save the real lessons "
                            "(pattern/feedback), then delete this file.",
                    "candidates": candidates}, fh, indent=2)
+    queued = set(_read_json(ledger_file, {}).get("queued", []))
+    queued.update(fingerprint(c) for c in candidates)
+    with open(ledger_file, "w", encoding="utf-8") as fh:
+        json.dump({"session_id": session, "queued": sorted(queued)}, fh)
     return 0
 
 

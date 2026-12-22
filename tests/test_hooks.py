@@ -447,6 +447,101 @@ class TestCaptureMiner(unittest.TestCase):
         self.assertEqual(candidates, [])
 
 
+
+class TestCaptureTriageSticks(unittest.TestCase):
+    """Deleting a reviewed queue file must not be undone by the next stop.
+
+    The miner runs at every stop and re-reads the whole transcript. Until the
+    ledger existed, the queue file /pattern-save had just deleted came back at
+    the next stop with the same candidates, so triage never stuck: in an
+    arango-entity-resolution session on 2026-12-19..21 the same 8 candidates
+    were deleted three times and returned each time.
+    """
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.cwd = self.dir.name
+        self.transcript = os.path.join(self.cwd, "t.jsonl")
+        self.queue = os.path.join(self.cwd, ".pattern-capture-queue", "sess-1.json")
+        self.write(5)
+
+    def write(self, n):
+        """A transcript with n distinct resolved failures (2n tool calls)."""
+        with open(self.transcript, "w") as fh:
+            for i in range(n):
+                for tid, ok in ((f"f{i}", False), (f"s{i}", True)):
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [
+                        {"type": "tool_use", "id": tid, "name": "Bash",
+                         "input": {"command": f"tool{i} --run"}}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [
+                        {"type": "tool_result", "tool_use_id": tid,
+                         "content": "ok" if ok else "boom", "is_error": not ok}]}}) + "\n")
+
+    def stop(self):
+        subprocess.run([sys.executable, os.path.join(HOOKS, "capture_candidates.py")],
+                       cwd=self.cwd, input=json.dumps(
+                           {"transcript_path": self.transcript, "session_id": "sess-1"}),
+                       text=True, capture_output=True, timeout=30, check=True)
+
+    def queued(self):
+        if not os.path.exists(self.queue):
+            return []
+        with open(self.queue) as fh:
+            return [c["summary"].split("'")[1] for c in json.load(fh)["candidates"]]
+
+    def test_a_deleted_queue_file_stays_deleted(self):
+        self.stop()
+        self.assertEqual(len(self.queued()), 5)
+        os.remove(self.queue)
+        self.stop()
+        self.assertFalse(os.path.exists(self.queue),
+                         f"triaged candidates came back: {self.queued()}")
+
+    def test_control_an_untriaged_queue_survives_the_next_stop(self):
+        """Without this, the test above would pass if the miner queued nothing."""
+        self.stop()
+        first = self.queued()
+        self.stop()
+        self.assertEqual(self.queued(), first)
+        self.assertEqual(len(first), 5)
+
+    def test_a_new_candidate_after_triage_is_queued_alone(self):
+        self.stop()
+        os.remove(self.queue)
+        self.write(6)
+        self.stop()
+        self.assertEqual(self.queued(), ["tool5"])
+
+    def test_removing_one_entry_dismisses_only_that_one(self):
+        self.stop()
+        with open(self.queue) as fh:
+            data = json.load(fh)
+        data["candidates"] = [c for c in data["candidates"] if "'tool0'" not in c["summary"]]
+        with open(self.queue, "w") as fh:
+            json.dump(data, fh)
+        self.stop()
+        self.assertEqual(sorted(self.queued()), ["tool1", "tool2", "tool3", "tool4"])
+
+    def test_triaged_candidates_do_not_crowd_out_unseen_ones(self):
+        """The cap of 8 is applied after triage, or candidates 9+ would never surface."""
+        self.write(10)
+        self.stop()
+        self.assertEqual(len(self.queued()), 8)
+        os.remove(self.queue)
+        self.stop()
+        self.assertEqual(sorted(self.queued()), ["tool8", "tool9"])
+
+    def test_the_digest_does_not_count_the_ledger(self):
+        """session_recall counts *.json in the queue directory as pending reviews."""
+        self.stop()
+        os.remove(self.queue)
+        self.stop()
+        names = os.listdir(os.path.dirname(self.queue))
+        self.assertEqual([n for n in names if n.endswith(".json")], [])
+        self.assertIn(".seen-sess-1", names)
+
+
 class TestCursorApplyGate(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
