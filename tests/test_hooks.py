@@ -447,6 +447,128 @@ class TestCaptureMiner(unittest.TestCase):
         self.assertEqual(candidates, [])
 
 
+class TestCaptureErrorMarkers(unittest.TestCase):
+    """A result is a failure by its text only when the text has the shape of a diagnostic.
+
+    The marker pattern once matched `401`, `403`, `500`, `failed`, `error` and
+    `Exception` wherever they stood. Triage of one project's queue on 2026-12-25 found 3 of
+    its 8 candidates were such matches inside data and prose, and across 60 local
+    transcripts the pattern called a fifth of all unflagged results failures.
+    """
+
+    _load = TestCaptureMiner._load
+    _transcript = TestCaptureMiner._transcript
+    _use = staticmethod(TestCaptureMiner._use)
+    _result = staticmethod(TestCaptureMiner._result)
+
+    #: Output of commands that worked, modelled on real transcripts with the values
+    #: replaced. The first three have the shape of the hits that triage found.
+    NOT_FAILURES = (
+        "OWNS 2 12 24 22 1940312 0\nUSES 2 1 2 2 150076 0",
+        '{"obs":[{"_key":"proj_20260102_174500_1","detail":"..."}],"error":null}',
+        "Every saved query MUST run and return non-error results.",
+        # status codes that are only numbers
+        "497-    self,\n498-    db: StandardDatabase,\n500-    retries: int,",
+        "| run-a | 6 | 0.401 | 0.342 | 0.500 |",
+        "src/a.py:10:1: F401 'typing.Tuple' imported but unused",
+        "#403 OPEN updated 11-20T06:54 comments=0",
+        "99a5403 docs: describe the retry policy",
+        'assert "LIMIT 500" in sql',
+        "raise HTTPException(status_code=500, detail=str(e))",
+        # failed, as a counter or in prose
+        '{"_key":"k","usage_count":4,"applied_worked":3,"applied_failed":0}',
+        "{'claims': 2, 'verified': 2, 'failed': 0, 'action_required': ''}",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured",
+        "5563 passed, 107 skipped, 16 xfailed, 939 warnings in 87.12s",
+        "fix(api): say when the check was skipped, not just when it failed (#21)",
+        # error, in prose and in source being read
+        "refused with an error naming the column, and loads nothing.",
+        "### 8.5 Error handling\n\nAll error messages shown to the user are short.",
+        'eprintln!("error: {err}");',
+        'error_msg = f"parse error: {exc}"',
+        "match err {\n    Error::Parse { message, line, .. } => {",
+        "import urllib.error\nimport urllib.request",
+        "All checks passed!\n0 errors, 0 warnings",
+        # Exception, in source being read
+        "    try:\n        col.insert(doc)\n    except Exception:\n        return {}",
+        "    except Exception as exc:  # noqa: BLE001",
+        "    except (KeyError, FooException):\n        pass",
+        "from fastapi import Depends, HTTPException, Request",
+        "a named exception: NotConfigured, raised from the request helper",
+    )
+
+    #: Output of commands that failed without the harness saying so, e.g. behind a pipe.
+    FAILURES = (
+        "Traceback (most recent call last):\n  File \"x.py\", line 1",
+        "zsh: command not found: shuf",
+        "ls: AGENTS.md: No such file or directory",
+        "AQLQueryExecuteError: [HTTP 400][ERR 1501] syntax error, unexpected DESC",
+        "fatal: not a git repository",
+        '{"result": {"error": "AQL: syntax error", "error_code": 1501}}',
+        "✗ 2 checks did not pass",
+        "error: failed to push some refs to 'origin'",
+        "src/a.py:90: error: Incompatible types in assignment  [assignment]",
+        "Error response from daemon: No such container: x",
+        "ERROR tests/test_parser.py - ImportError",
+        "error[E0308]: mismatched types",
+        "app/layout.tsx(1,31): error TS2307: Cannot find module 'next'",
+        "Found 3 errors in 1 file (checked 97 source files)",
+        "!!!!! Interrupted: 1 error during collection !!!!!",
+        "FAILED tests/test_x.py::test_y - AssertionError",
+        "1 failed, 97 passed, 1 deselected in 1.60s",
+        "test result: FAILED. 22 passed; 2 failed; 0 ignored",
+        "trim trailing whitespace..................................Failed",
+        "java.lang.IllegalStateException: no session",
+        "EXCEPTION: AQLQueryExecuteError",
+        'Exception in thread "main" java.lang.Error',
+        "gh: Resource not accessible by integration (HTTP 403)",
+        "HTTP/1.1 500 Internal Server Error",
+        "error: POST /api/v1/items -> HTTP 500: {\"code\":13}",
+        '{"message":"Must have admin rights","status":"403"}',
+        "request finished status_code=500 path=/graphs",
+        '{"code":401,"error":true,"errorMessage":"User not authenticated","errorNum":11}',
+        "requests.exceptions.HTTPError: 403 Client Error: Forbidden for url",
+        "401 Unauthorized",
+    )
+
+    def test_working_output_that_mentions_a_marker_is_not_a_failure(self):
+        cc = self._load()
+        for out in self.NOT_FAILURES:
+            with self.subTest(out=out):
+                m = cc.ERROR_MARKER_RE.search(out)
+                self.assertIsNone(m, m and "matched %r" % m.group(0))
+
+    def test_a_diagnostic_is_a_failure(self):
+        cc = self._load()
+        for out in self.FAILURES:
+            with self.subTest(out=out):
+                self.assertIsNotNone(cc.ERROR_MARKER_RE.search(out))
+
+    def test_a_number_in_the_output_queues_no_candidate(self):
+        """End to end: a count that happens to contain 403."""
+        cc = self._load()
+        entries = [
+            self._use("b1", "Bash", "python pairs.py | grep -v total"),
+            self._result("b1", self.NOT_FAILURES[0]),
+            self._use("b2", "Bash", "grep -n classes scripts/x.py"),
+            self._result("b2", "12:    classes = []"),
+        ]
+        candidates, n = cc.mine(self._transcript(entries))
+        self.assertEqual(n, 2)
+        self.assertEqual(candidates, [])
+
+    def test_the_harness_flag_still_counts_without_any_marker(self):
+        cc = self._load()
+        entries = [
+            self._use("b1", "Bash", "make build"),
+            self._result("b1", "nothing recognisable here", is_error=True),
+            self._use("b2", "Bash", "make build"),
+            self._result("b2", "built"),
+        ]
+        candidates, _ = cc.mine(self._transcript(entries))
+        self.assertEqual([c["kind"] for c in candidates], ["resolved-failure"])
+
+
 
 class TestCaptureTriageSticks(unittest.TestCase):
     """Deleting a reviewed queue file must not be undone by the next stop.

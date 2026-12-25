@@ -93,11 +93,52 @@ CORRECTION_RE = re.compile(
     r"|\bvery\s+weak\b|\bnot\s+acceptable\b)",
     re.IGNORECASE)
 
-ERROR_MARKER_RE = re.compile(
-    r"(?:Traceback \(most recent call last\)|command not found|No such file or directory"
-    r"|ERR \d{3,4}|\bfatal:|\berror\b[:\s]|\"error\"\s*:\s*\""  # MCP error envelope
-    r"|Exception\b|FAILED\b|✗|401|403|500)",
-    re.IGNORECASE)
+#: HTTP statuses that say a call was refused or the server broke.
+_STATUS = r"(?:401|403|500)"
+
+#: Text that marks a tool result as a failure when the harness did not flag it
+#: (a failing command piped into `tail` exits 0, and an MCP tool returns its error
+#: as an ordinary result). Every alternative is the SHAPE of a diagnostic, never a
+#: bare word or number, because most tool output is data and prose that only
+#: mentions them. Before 2026-12-25 the pattern matched `401`, `403`, `500`,
+#: `failed`, `error` and `Exception` anywhere. In one queue triaged that day, 3 of
+#: 8 candidates were such hits (a row count with 403 among its digits, a document
+#: key holding the time 174500, the phrase "non-error results" in a requirements
+#: file). Across 60 local transcripts it called a fifth of the results the harness
+#: had not flagged failures, on text such as an `applied_failed: 0` counter,
+#: `0 failed`, a line number, or `except Exception` in source being read. A missed
+#: failure costs one candidate. A false one costs the reviewer's attention at every
+#: triage, so an alternative that cannot tell the two apart is left out.
+ERROR_MARKER_RE = re.compile("|".join((
+    r"Traceback \(most recent call last\)",
+    r"command not found",
+    r"No such file or directory",
+    r"ERR \d{3,4}",                                    # ArangoDB: [HTTP 400][ERR 1501]
+    r"\bfatal:",
+    r"\"error\"\s*:\s*\"",                             # MCP error envelope
+    r"✗",
+    # error: as a diagnostic prefix. Not opening a string literal or filling a
+    # format placeholder ("error: {err}"), which is source being read, and not a
+    # Rust path (Error::Parse).
+    r"(?<![\"'`])\berror:(?!:)(?!\s*\{[\w.!:]*\})",
+    r"^\s*(?-i:Error|ERROR)\b(?!::)",                  # ERROR tests/x.py - ImportError
+    r"\berror\s*\[[A-Z]\d+\]",                         # rustc: error[E0308]
+    r"\berror [A-Z]{1,4}\d{3,}\b",                     # tsc, csc, msvc: error TS2304
+    r"(?<![\d.])[1-9]\d* errors?\b",                   # pytest, ruff, mypy: 2 errors
+    # FAILED in capitals is a test runner's verdict; in lower case it is a counter
+    # name or prose unless a count of at least one comes before it.
+    r"(?-i:\bFAILED\b)",
+    r"(?<![\d.])[1-9]\d* failed\b",                    # pytest: 3 failed, 9 passed
+    r"\.{3,}Failed\b",                                 # pre-commit: hook........Failed
+    # A raised exception, not `except Exception:` in source.
+    r"(?-i:(?<!except )(?<![\w.])[\w.]*(?:Exception|EXCEPTION):)",
+    r"\bException in thread\b",
+    # A status code only where something says it is one.
+    r"\bHTTP(?:/\d(?:\.\d)?)?[ :]\s*" + _STATUS + r"\b",
+    r"(?<!\()\bstatus(?:[ _-]?code)?[\"']?\s*[:=]?\s*[\"']?" + _STATUS + r"\b",
+    r"\b(?:error[ _-]?)?code[\"']?\s*[:=]\s*[\"']?" + _STATUS + r"\b",
+    _STATUS + r"\s+(?:Unauthorized|Forbidden|Internal Server Error|(?:Client|Server) Error)\b",
+)), re.IGNORECASE | re.MULTILINE)
 
 
 def _last_segment_head(command):
