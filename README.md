@@ -33,8 +33,8 @@ cross-project capabilities, backed by ArangoDB:
 3. **Automatic recall, capture, and enforcement** — a SessionStart hook injects a per-project
    digest (open gaps, PRD staleness, feedback memories, top patterns); a PostToolUse hook queues
    drift markers (code *and* PRD edits, incl. MultiEdit/NotebookEdit); a Stop hook mines the
-   session transcript for **candidate memories** (resolved tool failures — Bash or MCP — and user
-   corrections → `.pattern-capture-queue/`, triaged by `/pattern-save`); a Stop gate blocks session
+   session transcript for **candidate memories** (a Bash or MCP call that failed and the changed
+   call that then worked, and user corrections → `.pattern-capture-queue/`, triaged by `/pattern-save`); a Stop gate blocks session
    end (once) while the drift queue is non-empty. Cursor-native project hooks now mirror the
    Claude hooks. Both clients track searched pattern keys and issue one attribution follow-up when
    `pattern-applied` was omitted; they never equate "surfaced" with "applied." Everything is
