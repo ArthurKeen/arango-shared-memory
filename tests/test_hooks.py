@@ -416,23 +416,36 @@ class TestCaptureMiner(unittest.TestCase):
         return {"type": "user", "message": {"content": [
             {"type": "tool_result", "tool_use_id": tid, "content": out, "is_error": is_error}]}}
 
-    def test_mines_bash_and_mcp_resolved_failures(self):
+    def _use_mcp(self, tid, name, given):
+        entry = self._use(tid, name)
+        entry["message"]["content"][0]["input"] = given
+        return entry
+
+    def test_mines_bash_and_mcp_corrected_calls(self):
         cc = self._load()
         entries = [
-            self._use("b1", "Bash", "cd x && pytest -q"),
-            self._result("b1", "E   assert False\nFAILED", is_error=True),
-            self._use("m1", "execute-aql-query"),
-            self._result("m1", json.dumps({"result": {"error": "AQL: syntax error", "error_code": 1501}})),
-            self._use("b2", "Bash", "pytest -q"),
-            self._result("b2", "3 passed"),
-            self._use("m2", "execute-aql-query"),
+            self._use("b1", "Bash", "cd x && git rebase origin/main 2>&1 | tail -3"),
+            self._result("b1", "error: cannot rebase: You have unstaged changes."),
+            self._use_mcp("m1", "execute-aql-query",
+                          {"aql_query": "FOR p IN c RETURN {k: p._key, desc: p.text}"}),
+            self._result("m1", json.dumps({"result": {
+                "error": "AQL: syntax error, unexpected DESC", "error_code": 1501}})),
+            self._use("b2", "Bash", "cd x && git rebase --autostash origin/main"),
+            self._result("b2", "Successfully rebased"),
+            self._use_mcp("m2", "execute-aql-query",
+                          {"aql_query": "FOR p IN c RETURN {k: p._key, descr: p.text}"}),
             self._result("m2", json.dumps({"result": {"rows": []}})),
         ]
         candidates, n = cc.mine(self._transcript(entries))
-        summaries = " ".join(c["summary"] for c in candidates)
         self.assertEqual(n, 4)                       # 4 tool events recorded (Bash + MCP)
-        self.assertIn("pytest", summaries)           # Bash resolved-failure
-        self.assertIn("execute-aql-query", summaries)  # MCP resolved-failure
+        git, aql = (c["evidence"] for c in candidates)
+        self.assertEqual(git, {
+            "tool": "git", "error": "error: cannot rebase: You have unstaged changes.",
+            "failed": "git rebase origin/main",
+            "succeeded": "git rebase --autostash origin/main"})
+        self.assertEqual(aql["tool"], "execute-aql-query")
+        self.assertIn("unexpected DESC", aql["error"])
+        self.assertIn("descr:", aql["succeeded"])
 
     def test_edit_write_churn_is_ignored(self):
         cc = self._load()
@@ -445,6 +458,149 @@ class TestCaptureMiner(unittest.TestCase):
         candidates, n = cc.mine(self._transcript(entries))
         self.assertEqual(n, 0)          # Edit/Write are not captured
         self.assertEqual(candidates, [])
+
+
+class TestCaptureCorrectedCalls(unittest.TestCase):
+    """A candidate is a call that was wrong and the change that fixed it.
+
+    Until 2026-12-25 any failure followed by a success of "the same program" (the
+    first word of the last pipeline segment) was a candidate. 68 local transcripts
+    yielded 1,070, and of 40 sampled 2 were real. The cases are modelled on those.
+    """
+
+    _load = TestCaptureMiner._load
+    _transcript = TestCaptureMiner._transcript
+    _use = staticmethod(TestCaptureMiner._use)
+    _use_mcp = TestCaptureMiner._use_mcp
+    _result = staticmethod(TestCaptureMiner._result)
+
+    def _pairs(self, before, error, after, tool="Bash", ok="done", between=()):
+        cc = self._load()
+        if tool == "Bash":
+            before, after = {"command": before}, {"command": after}
+        # Bash failures carry the harness flag, so a pair that is not mined was
+        # rejected by the pairing rules and not because the failure went unnoticed.
+        entries = [self._use_mcp("a", tool, before),
+                   self._result("a", error, is_error=tool == "Bash")]
+        for i, command in enumerate(between):
+            entries += [self._use(f"x{i}", "Bash", command), self._result(f"x{i}", "ok")]
+        entries += [self._use_mcp("b", tool, after), self._result("b", ok)]
+        return [c["evidence"] for c in cc.mine(self._transcript(entries))[0]]
+
+    def test_corrected_commands_are_mined(self):
+        for before, error, after in (
+            ("git branch -d topic/x", "error: the branch 'topic/x' is not fully merged",
+             "git branch -D topic/x"),
+            ("cd w; git grep -n 'def f' -A30 -- src | head",
+             "fatal: unable to resolve revision: -A30", "git grep -n 'def f' -- src"),
+            ("docker run -d --name db -p 127.0.0.1:18529:8529 arangodb:3.12 && sleep 5",
+             "docker: Error response from daemon: port is already allocated",
+             "docker run -d --name db -p 127.0.0.1:18631:8529 arangodb:3.12"),
+            # -q is normally only noise, but here it is what the program rejected.
+            ("python3 -m venv .v -q", "venv: error: unrecognized arguments: -q",
+             "python3 -m venv .v"),
+            ("byoc rollback --to 1.9.1 <<'E'\nit's unbalanced\nE",
+             "error: app 1.9.1 is not uploaded. Available: 1.9.0-1, 1.9.1-1",
+             "byoc rollback --to 1.9.1-1"),
+        ):
+            with self.subTest(before=before):
+                self.assertEqual(len(self._pairs(before, error, after)), 1)
+
+    def test_unrelated_or_routine_pairs_are_not(self):
+        fail = "error: cannot rebase: You have unstaged changes."
+        for why, before, error, after in (
+            ("same trailing program only", "git rebase main | tail -3", fail,
+             "gh pr list --limit 3 | tail -3"),
+            ("identical retry", "git rebase main", fail, "git rebase main"),
+            ("only verbosity changed", "git rebase main", fail, "git rebase -q main"),
+            ("another subcommand", "git rebase main", fail, "git status main"),
+            ("a test turning green", "pytest -q tests/a.py", "FAILED tests/a.py::t - boom",
+             "pytest -q -x tests/a.py"),
+            ("another program failed", "git show docs/x --stat; ls docs/x",
+             "ls: docs/x: invalid argument", "git show docs/y --stat"),
+            ("the target was not there", "git show v2 --stat",
+             "fatal: ambiguous argument 'v2': unknown revision", "git show v1 --stat"),
+            ("the same call also worked later", "git rebase main", fail,
+             "git rebase main && git rebase --autostash main"),
+            ("shell plumbing", "sed -n -z 1p x", "sed: invalid option -- z", "sed -n 1p x"),
+            ("a different call altogether", "gh run list --branch a", "gh: unknown flag --branch",
+             "gh run list --limit 3 --json name,status -q .[0].name --repo a/b"),
+            ("the error names an argument both share, and no option changed",
+             "docker exec webapp ready -U me", "error: webapp is paused",
+             "docker exec webapp ready -U you"),
+            ("an outage", "gh api repos/a/b --jq .id", "error: api: connection refused",
+             "gh api repos/a/c --jq .id"),
+            ("a missing token scope", "gh api orgs/a/x --jq .id",
+             'gh: This API operation needs the "admin:org" scope.', "gh api repos/a/x --jq .id"),
+            ("no error text to judge by", "git rebase main", "FAILED",
+             "git rebase --autostash main"),
+            ("unparseable shell", "git rebase 'main", fail, "git rebase --autostash main"),
+        ):
+            with self.subTest(why=why):
+                self.assertEqual(self._pairs(before, error, after), [])
+
+    def test_the_correction_must_follow_soon(self):
+        case = ("git rebase main", "error: cannot rebase: You have unstaged changes.",
+                "git rebase --autostash main")
+        window = self._load().WINDOW
+        self.assertEqual(len(self._pairs(*case, between=["ls"] * (window - 1))), 1)
+        self.assertEqual(self._pairs(*case, between=["ls"] * window), [])
+
+    def test_mcp_pairs_need_a_teaching_error_and_a_changed_call(self):
+        def error(message):
+            return json.dumps({"contractVersion": "3.0", "status": "error", "data": None,
+                               "error": {"code": "1", "message": message}},
+                              separators=(",", ":"))
+        base = {"collection_name": "alerts", "search_fields": {"_key": "a"},
+                "document_data": {"_key": "a", "state": "resolved"}}
+        fixed = dict(base, document_data={"_key": "a", "state": "closed"})
+        tool = "mcp__mem-mcp__upsert-document"
+        rule = error("alerts: state must be open or closed")
+        self.assertEqual(self._pairs(base, rule, fixed, tool), [{
+            "tool": tool, "error": "alerts: state must be open or closed",
+            "failed": '{"document_data.state": "resolved"}',
+            "succeeded": '{"document_data.state": "closed"}'}])
+        for why, text, after in (
+            ("identical retry", rule, base),
+            ("another document", rule, {"collection_name": "other", "x": [1, 2, 3, 4, 5, 6]}),
+            ("timeout", error("runtime_limit_exceeded"), fixed),
+            ("the schema error already says the fix",
+             error("1 validation error for upsertArguments search_fields Field required"), fixed),
+            ("an error with no content", error("AQL Error: None"), fixed),
+        ):
+            with self.subTest(why=why):
+                self.assertEqual(self._pairs(base, text, after, tool), [])
+
+    def test_a_successful_call_that_returns_an_error_text_did_not_fail(self):
+        returned = ('{"contractVersion":"3.0","status":"success","data":'
+                    '{"note":"error: AQL [ERR 1501] seen earlier"}}')
+        self.assertEqual(self._pairs({"k": "a", "limit": 5, "x": 1}, returned,
+                                     {"k": "a", "limit": 6, "x": 1}, "mcp__m-x__read-doc"), [])
+
+    def test_one_mistake_repeated_is_one_candidate(self):
+        entries = []
+        for i in range(3):
+            entries += [
+                self._use(f"f{i}", "Bash", f"git branch -d topic/{i}"),
+                self._result(f"f{i}", f"error: the branch 'topic/{i}' is not fully merged"),
+                self._use(f"s{i}", "Bash", f"git branch -D topic/{i}"),
+                self._result(f"s{i}", "Deleted")]
+        self.assertEqual(len(self._load().mine(self._transcript(entries))[0]), 1)
+
+    def test_pasted_and_quoted_text_is_not_a_correction(self):
+        cc = self._load()
+
+        def corrections(text):
+            entry = {"type": "user", "message": {"content": text}}
+            return cc.mine(self._transcript([entry]))[0]
+
+        self.assertEqual(corrections('Should we file the "still wrong" issues?'), [])
+        self.assertEqual(corrections("no need, leave it running"), [])
+        self.assertEqual(corrections(
+            '<pasted_content id="1"> that\'s wrong </pasted_content id="1"> summarise it'), [])
+        self.assertEqual(len(corrections(
+            'that\'s wrong <pasted_content id="1"> x </pasted_content id="1">')), 1)
+        self.assertEqual(len(corrections("No dont do that")), 1)
 
 
 class TestCaptureErrorMarkers(unittest.TestCase):
@@ -544,30 +700,24 @@ class TestCaptureErrorMarkers(unittest.TestCase):
             with self.subTest(out=out):
                 self.assertIsNotNone(cc.ERROR_MARKER_RE.search(out))
 
+    def _candidates(self, output, **flag):
+        """Queue size for a call that returned `output`, then worked once corrected."""
+        cc = self._load()
+        return len(cc.mine(self._transcript([
+            self._use("b1", "Bash", "pairs run --all"), self._result("b1", output, **flag),
+            self._use("b2", "Bash", "pairs run"), self._result("b2", "done")]))[0])
+
     def test_a_number_in_the_output_queues_no_candidate(self):
         """End to end: a count that happens to contain 403."""
-        cc = self._load()
-        entries = [
-            self._use("b1", "Bash", "python pairs.py | grep -v total"),
-            self._result("b1", self.NOT_FAILURES[0]),
-            self._use("b2", "Bash", "grep -n classes scripts/x.py"),
-            self._result("b2", "12:    classes = []"),
-        ]
-        candidates, n = cc.mine(self._transcript(entries))
-        self.assertEqual(n, 2)
-        self.assertEqual(candidates, [])
+        said = "\npairs: unknown option --all"
+        self.assertEqual(self._candidates(self.NOT_FAILURES[0] + said), 0)
+        self.assertEqual(self._candidates("HTTP 403" + said), 1)       # control
 
     def test_the_harness_flag_still_counts_without_any_marker(self):
-        cc = self._load()
-        entries = [
-            self._use("b1", "Bash", "make build"),
-            self._result("b1", "nothing recognisable here", is_error=True),
-            self._use("b2", "Bash", "make build"),
-            self._result("b2", "built"),
-        ]
-        candidates, _ = cc.mine(self._transcript(entries))
-        self.assertEqual([c["kind"] for c in candidates], ["resolved-failure"])
-
+        said = "pairs: unknown option --all"
+        self.assertIsNone(self._load().ERROR_MARKER_RE.search(said))
+        self.assertEqual(self._candidates(said, is_error=True), 1)
+        self.assertEqual(self._candidates(said), 0)                    # control
 
 
 class TestCaptureTriageSticks(unittest.TestCase):
@@ -595,15 +745,17 @@ class TestCaptureTriageSticks(unittest.TestCase):
                 for tid, ok in ((f"f{i}", False), (f"s{i}", True)):
                     fh.write(json.dumps({"type": "assistant", "message": {"content": [
                         {"type": "tool_use", "id": tid, "name": "Bash",
-                         "input": {"command": f"tool{i} --run"}}]}}) + "\n")
+                         "input": {"command": f"tool{i} run "
+                                              + ("--good" if ok else "--bad")}}]}}) + "\n")
                     fh.write(json.dumps({"type": "user", "message": {"content": [
                         {"type": "tool_result", "tool_use_id": tid,
-                         "content": "ok" if ok else "boom", "is_error": not ok}]}}) + "\n")
+                         "content": "ok" if ok else f"tool{i}: unknown option --bad",
+                         "is_error": not ok}]}}) + "\n")
 
-    def stop(self):
+    def stop(self, session="sess-1"):
         subprocess.run([sys.executable, os.path.join(HOOKS, "capture_candidates.py")],
                        cwd=self.cwd, input=json.dumps(
-                           {"transcript_path": self.transcript, "session_id": "sess-1"}),
+                           {"transcript_path": self.transcript, "session_id": session}),
                        text=True, capture_output=True, timeout=30, check=True)
 
     def queued(self):
@@ -653,6 +805,14 @@ class TestCaptureTriageSticks(unittest.TestCase):
         os.remove(self.queue)
         self.stop()
         self.assertEqual(sorted(self.queued()), ["tool8", "tool9"])
+
+    def test_a_lesson_queued_in_one_session_is_not_queued_in_the_next(self):
+        self.stop()
+        self.write(6)
+        self.stop("sess-2")
+        with open(self.queue.replace("sess-1", "sess-2")) as fh:
+            queued = json.load(fh)["candidates"]
+        self.assertEqual([c["evidence"]["tool"] for c in queued], ["tool5"])
 
     def test_the_digest_does_not_count_the_ledger(self):
         """session_recall counts *.json in the queue directory as pending reviews."""
